@@ -48,6 +48,10 @@ def recv_line(conn):
 
 def handle(conn, addr):
     try:
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # low-latency forwarding
+        except Exception:
+            pass
         line  = recv_line(conn)          # e.g. "SERVER 482913" or "CLIENT 482913"
         parts = line.split()
         if len(parts) != 2:
