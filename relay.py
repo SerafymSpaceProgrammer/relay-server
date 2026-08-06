@@ -46,12 +46,25 @@ def recv_line(conn):
         buf += c
 
 
+def enable_keepalive(conn):
+    """OS-level keepalive so silently dead links are detected in ~1 min."""
+    try:
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        if hasattr(socket, "TCP_KEEPIDLE"):
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 30)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 10)
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
+    except Exception:
+        pass
+
+
 def handle(conn, addr):
     try:
         try:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)  # low-latency forwarding
         except Exception:
             pass
+        enable_keepalive(conn)
         line  = recv_line(conn)          # e.g. "SERVER 482913" or "CLIENT 482913"
         parts = line.split()
         if len(parts) != 2:
@@ -62,24 +75,37 @@ def handle(conn, addr):
 
         if role == "SERVER":
             event = threading.Event()
+            entry = {"server": conn, "event": event, "client": None}
             with sessions_lock:
-                sessions[code] = {"server": conn, "event": event, "client": None}
+                sessions[code] = entry
 
             print(f"[S] Code {code} registered from {addr[0]}")
             conn.sendall(b"WAITING\n")
 
-            # Wait up to 10 minutes for a client to connect
-            event.wait(timeout=600)
-
-            with sessions_lock:
-                session = sessions.pop(code, None)
-
-            if not session or not session["client"]:
-                print(f"[-] Code {code}: timeout, no client connected")
+            # Ping the host while waiting so proxies/NAT don't drop the idle
+            # link. The code stays registered for as long as the host is alive.
+            try:
+                while not event.wait(timeout=20):
+                    conn.sendall(b"PING\n")
+            except Exception:
+                # Host link died. Pop only OUR entry — the host may have already
+                # re-registered the same code over a fresh connection.
+                with sessions_lock:
+                    if sessions.get(code) is entry:
+                        sessions.pop(code, None)
+                print(f"[-] Code {code}: host link died while waiting")
                 conn.close()
                 return
 
-            client_conn = session["client"]
+            with sessions_lock:
+                if sessions.get(code) is entry:
+                    sessions.pop(code, None)
+
+            client_conn = entry["client"]
+            if not client_conn:
+                conn.close()
+                return
+
             conn.sendall(b"CONNECTED\n")
             print(f"[OK] Code {code}: bridged {addr[0]} ↔ {client_conn.getpeername()[0]}")
 
@@ -88,8 +114,15 @@ def handle(conn, addr):
             pipe(client_conn, conn)
 
         elif role == "CLIENT":
+            # Claim the session atomically so a second client can't hijack it
+            # and a timed-out entry can't be claimed mid-removal.
             with sessions_lock:
                 session = sessions.get(code)
+                if session and session["client"] is None:
+                    session["client"] = conn
+                    session["event"].set()
+                else:
+                    session = None
 
             if not session:
                 conn.sendall(b"NOT_FOUND\n")
@@ -98,12 +131,6 @@ def handle(conn, addr):
                 return
 
             conn.sendall(b"OK\n")
-
-            with sessions_lock:
-                if sessions.get(code):
-                    sessions[code]["client"] = conn
-                    sessions[code]["event"].set()
-
             print(f"[C] Code {code}: client joined from {addr[0]}")
             # Piping is handled by the server thread above
 
